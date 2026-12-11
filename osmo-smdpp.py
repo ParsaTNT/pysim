@@ -889,8 +889,12 @@ class SmDppHttpServer:
             raise ApiError('8.1', '6.1', 'eUICC signature is invalid')
 
         # Verify that the received smdpOid corresponds to the one in SM-DP+ CERT.DPauth.SIG
-        subj_alt_name = self.dp_auth.get_subject_alt_name()
-        if x509.ObjectIdentifier(ecsr['smdpOid']) != subj_alt_name.oid:
+        try:
+            subj_alt_name = self.dp_auth.get_subject_alt_name()
+            registered_ids = subj_alt_name.get_values_for_type(x509.RegisteredID)
+        except IndexError:
+            registered_ids = []
+        if len(registered_ids) != 1 or x509.ObjectIdentifier(ecsr['smdpOid']) != registered_ids[0]:
             raise ApiError('8.8', '3.10', 'The provided SM-DP+ OID is invalid.')
 
         if ecsr['transactionId'] != h2b(transactionId):
