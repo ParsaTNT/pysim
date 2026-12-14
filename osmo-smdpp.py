@@ -132,9 +132,12 @@ from pySim.esim import saip, PMO # noqa: E402
 from pySim.esim.es8p import ProfileMetadata,UnprotectedProfilePackage,ProtectedProfilePackage,BoundProfilePackage,BspInstance # noqa: E402
 from pySim.esim.x509_cert import oid, cert_policy_has_oid, cert_get_auth_key_id # noqa: E402
 from pySim.esim.x509_cert import CertAndPrivkey, CertificateSet, cert_get_subject_key_id, VerifyError # noqa: E402
+from pySim.esim.x509_cert import CertificateExpiredError # noqa: E402
 
 import logging # noqa: E402
 logger = logging.getLogger(__name__)
+
+MAX_SUPPORTED_SVN = bytes.fromhex('020700')
 
 
 def _disable_twisted_alpn_if_incompatible():
@@ -194,7 +197,7 @@ def b64encode2str(req: bytes) -> str:
 def set_headers(request: IRequest):
     """Set the request headers as mandatory by GSMA eSIM RSP."""
     request.setHeader('Content-Type', 'application/json;charset=UTF-8')
-    request.setHeader('X-Admin-Protocol', 'gsma/rsp/v2.1.0')
+    request.setHeader('X-Admin-Protocol', 'gsma/rsp/v2.7.0')
 
 def validate_request_headers(request: IRequest):
     """Validate mandatory HTTP headers according to SGP.22."""
@@ -535,7 +538,9 @@ class SmDppHttpServer:
         euiccInfo1_bin = b64decode(content['euiccInfo1'])
         euiccInfo1 = rsp.asn1.decode('EUICCInfo1', euiccInfo1_bin)
         logger.debug("Rx euiccInfo1: %s" % euiccInfo1)
-        #euiccInfo1['svn']
+        euicc_svn = bytes(euiccInfo1.get('svn') or b'')
+        if len(euicc_svn) != 3 or euicc_svn > MAX_SUPPORTED_SVN:
+            raise ApiError('8.8.3', '3.1', 'Unsupported eUICC specification version')
 
         # TODO: If euiccCiPKIdListForSigningV3 is present ...
 
@@ -643,15 +648,23 @@ class SmDppHttpServer:
         if cert_get_auth_key_id(eum_cert) != ss.ci_cert_id:
             raise ApiError('8.11.1', '3.9', 'Unknown')
 
-        # Verify the validity of the eUICC certificate chain
+        # Verify the EUM certificate first to preserve the certificate's role in error reporting.
         cs = CertificateSet(self.ci_get_cert_for_pkid(ss.ci_cert_id))
         cs.add_intermediate_cert(eum_cert)
         # TODO v3: otherCertsInChain
         try:
-            cs.verify_cert_chain(euicc_cert)
+            cs.verify_cert_chain(eum_cert)
+        except CertificateExpiredError:
+            raise ApiError('8.1.2', '6.3', 'EUM certificate expired')
         except VerifyError:
-            raise ApiError('8.1.3', '6.1', 'Verification failed (certificate chain)')
-        #   raise ApiError('8.1.3', '6.3', 'Expired')
+            raise ApiError('8.1.2', '6.1', 'Verification failed (EUM certificate chain)')
+
+        try:
+            cs.verify_cert_chain(euicc_cert)
+        except CertificateExpiredError:
+            raise ApiError('8.1.3', '6.3', 'eUICC certificate expired')
+        except VerifyError:
+            raise ApiError('8.1.3', '6.1', 'Verification failed (eUICC certificate chain)')
 
 
         # Verify euiccSignature1 over euiccSigned1 using pubkey from euiccCertificate.
