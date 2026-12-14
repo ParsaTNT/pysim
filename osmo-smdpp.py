@@ -600,8 +600,10 @@ class SmDppHttpServer:
         #output['otherCertsInChain'] = b64encode2str()
 
         # create SessionState and store it in rss
-        self.rss[transactionId] = rsp.RspSessionState(transactionId, serverChallenge,
-                                                      cert_get_subject_key_id(ci_cert))
+        session = rsp.RspSessionState(transactionId, serverChallenge,
+                                      cert_get_subject_key_id(ci_cert))
+        session.euicc_svn = euicc_svn
+        self.rss[transactionId] = session
 
         return output
 
@@ -684,6 +686,11 @@ class SmDppHttpServer:
         # Verification failed".
         if euiccSigned1['serverChallenge'] != ss.serverChallenge:
             raise ApiError('8.1', '6.1', 'Verification failed (serverChallenge)')
+
+        # SGP.22 v2.7 section 3.1.2 step 16 requires EUICCInfo2.svn to match
+        # the SVN supplied in EUICCInfo1 during InitiateAuthentication.
+        if bytes(euiccSigned1['euiccInfo2']['svn']) != ss.euicc_svn:
+            raise ApiError('8.1', '6.1', 'Verification failed (eUICC SVN)')
 
         # If ctxParams1 contains a ctxParamsForCommonAuthentication data object, the SM-DP+ Shall [...]
         # TODO: We really do a very simplistic job here, this needs to be properly implemented later,
