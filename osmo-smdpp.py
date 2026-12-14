@@ -112,6 +112,8 @@ from cryptography.hazmat.primitives.asymmetric import ec, dh # noqa: E402
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, PrivateFormat, NoEncryption, ParameterFormat # noqa: E402
 from pathlib import Path # noqa: E402
 import json # noqa: E402
+import hashlib # noqa: E402
+import hmac # noqa: E402
 import sys # noqa: E402
 import argparse # noqa: E402
 import uuid # noqa: E402
@@ -404,6 +406,51 @@ class ApiError(Exception):
         build_resp_header(js, 'Failed', self.status_code)
         return json.dumps(js)
 
+
+def load_order_confirmation_code_hash(orders_path: Path, matching_id: str) -> Optional[bytes]:
+    """Read the test-lab order's stored SHA-256 confirmation-code hash, if any."""
+    try:
+        with Path(orders_path).open(encoding='utf-8') as orders_file:
+            document = json.load(orders_file)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError('SM-DP+ order metadata is invalid') from error
+
+    orders = document.get('orders') if isinstance(document, dict) else None
+    if not isinstance(orders, list):
+        raise ValueError('SM-DP+ order metadata is invalid')
+    matches = [order for order in orders if isinstance(order, dict) and order.get('matching_id') == matching_id]
+    if len(matches) > 1:
+        raise ValueError('SM-DP+ order metadata contains a duplicate matching ID')
+    if not matches:
+        return None
+
+    stored_hash_hex = matches[0].get('stored_hashed_confirmation_code_hex')
+    if stored_hash_hex is None:
+        return None
+    if not isinstance(stored_hash_hex, str) or len(stored_hash_hex) != 64:
+        raise ValueError('Stored confirmation-code hash is invalid')
+    try:
+        stored_hash = bytes.fromhex(stored_hash_hex)
+    except ValueError as error:
+        raise ValueError('Stored confirmation-code hash is invalid') from error
+    if len(stored_hash) != 32:
+        raise ValueError('Stored confirmation-code hash is invalid')
+    return stored_hash
+
+
+def verify_order_confirmation_code_hash(
+        stored_hash: bytes, transaction_id: bytes, received_hash: Optional[bytes]) -> None:
+    """Verify the eUICC's SGP.22 transaction-bound Hashed Confirmation Code."""
+    if received_hash is None:
+        raise ApiError('8.2.7', '2.2', 'Confirmation Code hash is missing')
+    if len(stored_hash) != 32 or len(transaction_id) != 16 or len(received_hash) != 32:
+        raise ApiError('8.2.7', '3.8', 'Confirmation Code is refused')
+    expected_hash = hashlib.sha256(stored_hash + transaction_id).digest()
+    if not hmac.compare_digest(received_hash, expected_hash):
+        raise ApiError('8.2.7', '3.8', 'Confirmation Code is refused')
+
 class SmDppHttpServer:
     app = Klein()
 
@@ -457,6 +504,7 @@ class SmDppHttpServer:
     def __init__(self, server_hostname: str, ci_certs_path: str, common_cert_path: str, use_brainpool: bool = False, in_memory: bool = False):
         self.server_hostname = server_hostname
         self.upp_dir = os.path.realpath(os.path.join(DATA_DIR, 'upp'))
+        self.orders_path = Path(self.upp_dir).parent / 'orders.json'
         self.ci_certs = self.load_certs_from_path(ci_certs_path)
         # load DPauth cert + key
         self.dp_auth = CertAndPrivkey(oid.id_rspRole_dp_auth_v2)
@@ -711,6 +759,8 @@ class SmDppHttpServer:
                 if not os.path.isfile(path) or not os.access(path, os.R_OK):
                     raise ApiError('8.2.6', '3.8', 'Refused')
                 ss.matchingId = matchingId
+                ss.confirmation_code_hash = load_order_confirmation_code_hash(
+                    self.orders_path, matchingId)
                 with open(path, 'rb') as f:
                     pes = saip.ProfileElementSequence.from_der(f.read())
                     iccid_str = b2h(pes.get_pe_for_type('header').decoded['iccid'])
@@ -730,7 +780,7 @@ class SmDppHttpServer:
         # Put together smdpSigned2 + _bin
         smdpSigned2 = {
             'transactionId': h2b(ss.transactionId),
-            'ccRequiredFlag': False,        # whether the Confirmation Code is required
+            'ccRequiredFlag': ss.confirmation_code_hash is not None,
             #'bppEuiccOtpk': None,           # whether otPK.EUICC.ECKA already used for binding the BPP, tag '5F49'
             }
         smdpSigned2_bin = rsp.asn1.encode('SmdpSigned2', smdpSigned2)
@@ -780,6 +830,20 @@ class SmDppHttpServer:
         if h2b(transactionId) != euiccSigned2['transactionId']:
             raise ApiError('8.10.1', '3.9', 'The signed transactionId != outer transactionId')
 
+        confirmation_code_hash = getattr(ss, 'confirmation_code_hash', None)
+        if confirmation_code_hash is None:
+            # Preserve the order's confirmation-code requirement across a server restart.
+            confirmation_code_hash = load_order_confirmation_code_hash(
+                self.orders_path, ss.matchingId)
+            ss.confirmation_code_hash = confirmation_code_hash
+
+        if confirmation_code_hash is not None:
+            verify_order_confirmation_code_hash(
+                confirmation_code_hash,
+                h2b(transactionId),
+                euiccSigned2.get('hashCc'),
+            )
+
         # store otPK.EUICC.ECKA in session state
         ss.euicc_otpk = euiccSigned2['euiccOtpk']
         logger.debug("euiccOtpk: %s" % (b2h(ss.euicc_otpk)))
@@ -799,8 +863,6 @@ class SmDppHttpServer:
         euicc_public_key = ec.EllipticCurvePublicKey.from_encoded_point(ss.smdp_ot.curve, ss.euicc_otpk)
         ss.shared_secret = ss.smdp_ot.exchange(ec.ECDH(), euicc_public_key)
         logger.debug("shared_secret: %s" % b2h(ss.shared_secret))
-
-        # TODO: Check if this order requires a Confirmation Code verification
 
         #  Perform actual protection + binding of profile package (or return  pre-bound one)
         with open(os.path.join(self.upp_dir, ss.matchingId)+'.der', 'rb') as f:
