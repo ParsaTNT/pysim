@@ -15,23 +15,35 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import requests
-from typing import Optional, List
+from datetime import UTC, datetime
+from typing import List, Optional
 
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives import hashes
+import requests
 from cryptography import x509
-from cryptography.hazmat.primitives.serialization import load_pem_private_key, Encoding
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.serialization import Encoding, load_pem_private_key
 
 from pySim.utils import b2h
+
 
 def check_signed(signed: x509.Certificate, signer: x509.Certificate) -> bool:
     """Verify if 'signed' certificate was signed using 'signer'."""
     # this code only works for ECDSA, but this is all we need for GSMA eSIM
     pkey = signer.public_key()
     # this 'signed.signature_algorithm_parameters' below requires cryptography 41.0.0 :(
-    pkey.verify(signed.signature, signed.tbs_certificate_bytes, signed.signature_algorithm_parameters)
+    try:
+        pkey.verify(
+            signed.signature,
+            signed.tbs_certificate_bytes,
+            signed.signature_algorithm_parameters,
+        )
+    except InvalidSignature as exc:
+        raise VerifyError("Certificate signature verification failed") from exc
+    return True
+
 
 def cert_get_subject_key_id(cert: x509.Certificate) -> bytes:
     """Obtain the subject key identifier of the given cert object (as raw bytes)."""
@@ -66,6 +78,11 @@ class oid:
 
 class VerifyError(Exception):
     """An error during certificate verification,"""
+
+
+class CertificateExpiredError(VerifyError):
+    """A certificate in the chain has expired."""
+
 
 class CertificateSet:
     """A set of certificates consisting of a trusted [self-signed] CA root certificate,
@@ -142,7 +159,12 @@ class CertificateSet:
         CertificateSet."""
         depth = 1
         c = cert
+        now = datetime.now(UTC)
         while True:
+            if now < c.not_valid_before_utc:
+                raise VerifyError('Certificate is not yet valid')
+            if now > c.not_valid_after_utc:
+                raise CertificateExpiredError('Certificate has expired')
             aki = cert_get_auth_key_id(c)
             if aki == self.root_cert_id:
                 # last step:
